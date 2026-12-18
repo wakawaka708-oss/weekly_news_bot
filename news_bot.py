@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""
+週刊ニュースまとめ LINE Bot
+================================
+毎日: Google ニュースの RSS からカテゴリ別に見出しを集めて data/news.json に貯める
+毎週: 1週間分を Gemini で要約し、表紙画像つきの Flex メッセージを LINE に送る
+
+使い方:
+  python news_bot.py collect          # 今日のニュースを収集して保存
+  python news_bot.py build [--force]  # 1週間分のまとめ（画像＋送信データ）を作る
+  python news_bot.py send             # 作ったまとめを LINE に送る
+
+必要な環境変数（コードに直接書かないこと）:
+  LINE_CHANNEL_ACCESS_TOKEN  … LINE Messaging API のチャネルアクセストークン（必須: send）
+  LINE_USER_ID               … 自分だけに送りたいときの userId（省略時は友だち全員へ broadcast）
+  GEMINI_API_KEY             … Google AI Studio の API キー（省略時は AI 要約なしで見出しのみ）
+  GEMINI_MODEL               … 使うモデル（既定: gemini-3.5-flash-lite）
+  IMAGE_BASE_URL             … 表紙画像を置く公開 URL（GitHub Actions では自動設定）
+  NEWS_BOT_DIR               … データの保存先フォルダ（Colab で Google ドライブに置く場合など）
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+import feedparser
+import requests
+
+# ------------------------------------------------------------------
+# 設定
+# ------------------------------------------------------------------
+JST = dt.timezone(dt.timedelta(hours=9))
+BASE_DIR = Path(os.environ.get("NEWS_BOT_DIR") or Path(__file__).resolve().parent)
+DATA_FILE = BASE_DIR / "data" / "news.json"
+IMAGE_DIR = BASE_DIR / "images"
+OUT_FILE = BASE_DIR / "out" / "payload.json"
+
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+UA = "Mozilla/5.0 (compatible; weekly-news-linebot/1.0)"
+GN_PARAMS = "hl=ja&gl=JP&ceid=JP:ja"
+
+MAX_PER_CATEGORY_PER_DAY = 25   # 1カテゴリ1日あたりの保存上限
+KEEP_DAYS = 21                  # これより古いデータは削除
+KEEP_IMAGES_WEEKS = 8           # 表紙画像を残す週数
+TOP_N = 3                       # 各カテゴリで紹介する見出し数
+
+# 表示順に並べる。collect では "top"（主要ニュース）を最後に回して、
+# 同じ記事が専門カテゴリ側に入るようにしている。
+CATEGORIES = [
+    {"key": "top",       "name": "主要ニュース", "emoji": "📰", "color": "#E53935"},
+    {"key": "stock",     "name": "株式市場",     "emoji": "📈", "color": "#2E7D32",
+     "query": "日経平均 OR 株価 OR 株式市場 OR 東証"},
+    {"key": "world_econ", "name": "世界経済",    "emoji": "🌍", "color": "#1565C0",
+     "query": "世界経済 OR FRB OR 米国経済 OR 中国経済 OR 為替"},
+    {"key": "tech",      "name": "ITテック",     "emoji": "💻", "color": "#6A1B9A",
+     "topic": "TECHNOLOGY"},
+    {"key": "jp_econ",   "name": "日本経済",     "emoji": "🗾", "color": "#EF6C00",
+     "query": "日本経済 OR 日銀 OR 景気 OR 物価 OR 賃上げ"},
+    {"key": "jp_pol",    "name": "日本政治",     "emoji": "🏛️", "color": "#283593",
+     "query": "首相 OR 国会 OR 内閣 OR 与党 OR 野党"},
+    {"key": "world_pol", "name": "世界政治",     "emoji": "🌐", "color": "#00796B",
+     "query": "首脳会談 OR 外交 OR 国際情勢 OR 大統領"},
+    {"key": "crime",     "name": "犯罪・事件",   "emoji": "🚨", "color": "#5D4037",
+     "query": "逮捕 OR 容疑者 OR 詐欺 OR 事件"},
+]
+CAT_BY_KEY = {c["key"]: c for c in CATEGORIES}
+
+
+# ------------------------------------------------------------------
+# データ保存
+# ------------------------------------------------------------------
+def now_jst() -> dt.datetime:
+    return dt.datetime.now(JST)
+
+
+def load_data() -> dict:
+    if DATA_FILE.exists():
+        return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    return {"items": {}, "last_weekly": None}
+
+
+def save_data(data: dict) -> None:
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def prune(data: dict) -> None:
+    limit = now_jst() - dt.timedelta(days=KEEP_DAYS)
+    data["items"] = {
+        k: v for k, v in data["items"].items()
+        if dt.datetime.fromisoformat(v["collected_at"]) >= limit
+    }
+
+
+# ------------------------------------------------------------------
+# 収集（Google ニュース RSS: 無料・APIキー不要）
+# ------------------------------------------------------------------
+def feed_url(cat: dict) -> str:
+    if "query" in cat:
+        q = urllib.parse.quote(f'{cat["query"]} when:1d')
+        return f"https://news.google.com/rss/search?q={q}&{GN_PARAMS}"
+    if "topic" in cat:
+        return f"https://news.google.com/rss/headlines/section/topic/{cat['topic']}?{GN_PARAMS}"
+    return f"https://news.google.com/rss?{GN_PARAMS}"
+
+
+def fetch_feed(url: str):
+    r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+    r.raise_for_status()
+    return feedparser.parse(r.content)
+
+
+def normalize(title: str) -> str:
+    return re.sub(r"[\s「」『』【】()（）・、。!！?？:：\-—]", "", title).lower()
+
+
+def clean_title(title: str, source: str) -> str:
+    title = (title or "").strip()
+    if source and title.endswith(f" - {source}"):
+        title = title[: -len(source) - 3]
+    return title.strip()
+
+
+def entries_to_items(entries, cat_key: str, collected_at: str) -> list[dict]:
+    items = []
+    for e in entries[:MAX_PER_CATEGORY_PER_DAY]:
+        src = e.get("source") or {}
+        source = src.get("title", "") if hasattr(src, "get") else ""
+        title = clean_title(e.get("title", ""), source)
+        link = e.get("link", "")
+        if not title or not link.startswith("https://"):
+            continue
+        published = None
+        if e.get("published_parsed"):
+            published = dt.datetime(*e.published_parsed[:6], tzinfo=dt.timezone.utc).astimezone(JST).isoformat()
+        items.append({
+            "id": hashlib.sha1(normalize(title).encode()).hexdigest()[:16],
+            "title": title, "link": link, "source": source,
+            "published": published or collected_at,
+            "category": cat_key, "collected_at": collected_at,
+        })
+    return items
+
+
+def collect() -> None:
+    data = load_data()
+    collected_at = now_jst().isoformat(timespec="seconds")
+    order = [c for c in CATEGORIES if c["key"] != "top"] + [CAT_BY_KEY["top"]]
+    summary = {}
+    for cat in order:
+        try:
+            feed = fetch_feed(feed_url(cat))
+        except Exception as ex:  # 1カテゴリ失敗しても他は続ける
+            print(f"[警告] {cat['name']} の取得に失敗: {ex}")
+            continue
+        added = 0
+        for it in entries_to_items(feed.entries, cat["key"], collected_at):
+            if it["id"] in data["items"]:
+                continue
+            data["items"][it.pop("id")] = it
+            added += 1
+        summary[cat["name"]] = added
+        time.sleep(1)  # 相手サーバーに負担をかけないよう間隔をあける
+    prune(data)
+    save_data(data)
+    print("収集完了:", ", ".join(f"{k} +{v}" for k, v in summary.items()))
+    print(f"保存中の記事数: {len(data['items'])}")
+
+
+# ------------------------------------------------------------------
+# 要約（Gemini API 無料枠。キーが無ければ見出しだけで作る）
+# ------------------------------------------------------------------
+def fallback_summary(groups: dict) -> dict:
+    return {
+        "keywords": [],
+        "categories": {
+            k: {"summary": "", "top": list(range(min(TOP_N, len(v))))}
+            for k, v in groups.items()
+        },
+    }
+
+
+def summarize(groups: dict) -> dict:
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        print("GEMINI_API_KEY が未設定のため、AI要約なしで作成します")
+        return fallback_summary(groups)
+
+    lines = []
+    for cat in CATEGORIES:
+        items = groups.get(cat["key"], [])[:40]
+        if not items:
+            continue
+        lines.append(f"## {cat['key']}（{cat['name']}）")
+        lines += [f"{i}: {it['title']}" for i, it in enumerate(items)]
+
+    prompt = (
+        "あなたはニュース編集者です。以下は過去1週間に日本のニュースで報じられた見出しの一覧です"
+        "（カテゴリ別・番号付き）。\n"
+        "各カテゴリについて次を作ってください。\n"
+        "- summary: その週の主な動きを、見出しから読み取れる事実だけで80〜110字の日本語にまとめる。"
+        "推測・意見・評価は書かない。\n"
+        f"- top: 特に重要な見出しの番号を{TOP_N}つ。同じ話題の重複は避ける。\n"
+        "週全体を表す短いキーワードを5つ keywords に入れてください。\n"
+        '出力はJSONのみ: {"keywords": ["..."], "categories": {"<カテゴリkey>": {"summary": "...", "top": [0, 1, 2]}}}\n\n'
+        + "\n".join(lines)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
+    }
+    try:
+        r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        result = json.loads(text)
+    except Exception as ex:
+        print(f"[警告] Gemini 要約に失敗したため見出しのみで作成: {ex}")
+        return fallback_summary(groups)
+
+    # 返ってきた内容を検証（番号の範囲外などを除外）
+    clean = {"keywords": [str(k)[:12] for k in result.get("keywords", [])][:5], "categories": {}}
+    for k, items in groups.items():
+        c = (result.get("categories") or {}).get(k) or {}
+        top = [i for i in c.get("top", []) if isinstance(i, int) and 0 <= i < len(items)]
+        top = list(dict.fromkeys(top))[:TOP_N] or list(range(min(TOP_N, len(items))))
+        clean["categories"][k] = {"summary": str(c.get("summary", ""))[:140], "top": top}
+    return clean
+
+
+# ------------------------------------------------------------------
+# 表紙画像（matplotlib で描画）
+# ------------------------------------------------------------------
+def setup_japanese_font() -> None:
+    from matplotlib import font_manager, rcParams
+    candidates = sorted(glob.glob("/usr/share/fonts/**/NotoSansCJK*-Bold.ttc", recursive=True)) + \
+        sorted(glob.glob("/usr/share/fonts/**/NotoSansCJK*-Regular.ttc", recursive=True))
+    for path in candidates:
+        font_manager.fontManager.addfont(path)
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    for name in ("Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAGothic"):
+        if name in available:
+            rcParams["font.family"] = name
+            return
+    print("[警告] 日本語フォントが見つかりません。fonts-noto-cjk を入れてください（文字化けします）")
+
+
+def make_cover(groups: dict, keywords: list[str], start: dt.date, end: dt.date, path: Path) -> Path:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Circle, FancyBboxPatch
+
+    setup_japanese_font()
+    W, H = 12, 7.8  # 1200x780px（LINE の 20:13 比率）
+    fig = plt.figure(figsize=(W, H), dpi=100)
+    bg = fig.add_axes([0, 0, 1, 1])
+    bg.set_xlim(0, W); bg.set_ylim(0, H); bg.axis("off")
+    bg.add_patch(FancyBboxPatch((0, 0), W, H, boxstyle="square", fc="#0F1B2D", ec="none"))
+    # 飾りの円（イラスト風の背景）
+    for x, y, r, c, a in [(11.2, 7.3, 1.6, "#E53935", .25), (10.2, 6.6, .9, "#FFB300", .30),
+                          (.4, .3, 1.3, "#1E88E5", .25), (1.5, .1, .6, "#43A047", .30),
+                          (11.6, 1.0, .5, "#8E24AA", .35)]:
+        bg.add_patch(Circle((x, y), r, fc=c, alpha=a, ec="none"))
+
+    fig.text(.05, .89, "WEEKLY NEWS DIGEST", color="#FFB300", fontsize=17, weight="bold")
+    fig.text(.05, .80, "週刊ニュースまとめ", color="white", fontsize=36, weight="bold")
+    total = sum(len(v) for v in groups.values())
+    fig.text(.05, .73, f"{start:%Y/%m/%d} 〜 {end:%m/%d}　|　{total}件の記事から",
+             color="#B0BEC5", fontsize=14)
+
+    cats = [c for c in CATEGORIES if groups.get(c["key"])]
+    ax = fig.add_axes([.20, .17, .70, .51])
+    names = [c["name"] for c in cats][::-1]
+    counts = [len(groups[c["key"]]) for c in cats][::-1]
+    colors = [c["color"] for c in cats][::-1]
+    bars = ax.barh(names, counts, color=colors, height=.66)
+    for b, n in zip(bars, counts):
+        ax.text(b.get_width() + max(counts) * .015, b.get_y() + b.get_height() / 2,
+                f"{n}", va="center", color="white", fontsize=12, weight="bold")
+    ax.set_facecolor("none")
+    for s in ax.spines.values():
+        s.set_visible(False)
+    ax.tick_params(colors="white", labelsize=13, length=0)
+    ax.set_xticks([])
+    ax.set_xlim(0, max(counts) * 1.12 if counts else 1)
+
+    if keywords:
+        x = .05
+        for kw in keywords:
+            t = fig.text(x, .065, f" #{kw} ", color="#0F1B2D", fontsize=13, weight="bold",
+                         bbox=dict(boxstyle="round,pad=0.35", fc="#FFB300", ec="none"))
+            fig.canvas.draw()
+            x += t.get_window_extent().width / fig.bbox.width + .015
+            if x > .9:
+                break
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+    return path
+
+
+def image_url_for(filename: str) -> str | None:
+    base = os.environ.get("IMAGE_BASE_URL")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not base and repo:
+        branch = os.environ.get("GITHUB_REF_NAME", "main")
+        base = f"https://raw.githubusercontent.com/{repo}/{branch}/images"
+    return f"{base.rstrip('/')}/{filename}" if base else None
+
+
+def prune_images() -> None:
+    limit = now_jst().date() - dt.timedelta(weeks=KEEP_IMAGES_WEEKS)
+    for p in IMAGE_DIR.glob("weekly_*.png"):
+        try:
+            if dt.datetime.strptime(p.stem[7:], "%Y%m%d").date() < limit:
+                p.unlink()
+        except ValueError:
+            pass
+
+
+# ------------------------------------------------------------------
+# LINE Flex メッセージ
+# ------------------------------------------------------------------
+def cut(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def cover_bubble(total: int, ncat: int, keywords: list[str], start, end, image_url) -> dict:
+    body = [
+        {"type": "text", "text": "📬 週刊ニュースまとめ", "weight": "bold", "size": "xl", "wrap": True},
+        {"type": "text", "text": f"{start:%m/%d}〜{end:%m/%d}　{total}件・{ncat}カテゴリ",
+         "size": "sm", "color": "#888888", "margin": "sm"},
+    ]
+    if keywords:
+        body.append({"type": "text", "text": "  ".join(f"#{k}" for k in keywords),
+                     "size": "sm", "color": "#EF6C00", "wrap": True, "margin": "md"})
+    body.append({"type": "text", "text": "横にスワイプしてカテゴリ別に読む →",
+                 "size": "xs", "color": "#AAAAAA", "margin": "lg"})
+    bubble = {"type": "bubble", "size": "mega",
+              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if image_url:
+        bubble["hero"] = {"type": "image", "url": image_url, "size": "full",
+                          "aspectRatio": "20:13", "aspectMode": "cover"}
+    return bubble
+
+
+def category_bubble(cat: dict, items: list[dict], info: dict) -> dict:
+    contents = []
+    if info.get("summary"):
+        contents += [
+            {"type": "text", "text": info["summary"], "size": "sm", "wrap": True, "color": "#333333"},
+            {"type": "separator", "margin": "lg"},
+        ]
+    contents.append({"type": "text", "text": "注目の見出し", "size": "xs", "color": "#999999",
+                     "margin": "lg" if info.get("summary") else "none"})
+    for i in info["top"]:
+        it = items[i]
+        contents.append({
+            "type": "box", "layout": "vertical", "margin": "md", "spacing": "xs",
+            "action": {"type": "uri", "label": "記事を開く", "uri": it["link"][:1000]},
+            "contents": [
+                {"type": "text", "text": f"▶ {cut(it['title'], 70)}", "size": "sm",
+                 "color": "#1565C0", "wrap": True, "maxLines": 3},
+                {"type": "text", "text": it.get("source") or " ", "size": "xxs", "color": "#999999"},
+            ],
+        })
+    return {
+        "type": "bubble", "size": "mega",
+        "header": {"type": "box", "layout": "vertical", "backgroundColor": cat["color"],
+                   "paddingAll": "16px", "contents": [
+                       {"type": "text", "text": f"{cat['emoji']} {cat['name']}", "color": "#FFFFFF",
+                        "weight": "bold", "size": "lg"},
+                       {"type": "text", "text": f"今週 {len(items)}件", "color": "#FFFFFFCC", "size": "xs"},
+                   ]},
+        "body": {"type": "box", "layout": "vertical", "contents": contents},
+    }
+
+
+def build_message(groups, summary, start, end, image_url) -> dict:
+    total = sum(len(v) for v in groups.values())
+    bubbles = [cover_bubble(total, len(groups), summary["keywords"], start, end, image_url)]
+    for cat in CATEGORIES:
+        if groups.get(cat["key"]):
+            bubbles.append(category_bubble(cat, groups[cat["key"]], summary["categories"][cat["key"]]))
+    return {
+        "type": "flex",
+        "altText": f"📬 週刊ニュースまとめ {start:%m/%d}〜{end:%m/%d}（{total}件）",
+        "contents": {"type": "carousel", "contents": bubbles[:12]},
+    }
+
+
+# ------------------------------------------------------------------
+# 週次まとめ・送信
+# ------------------------------------------------------------------
+def group_week(data: dict, end: dt.datetime) -> dict:
+    start = end - dt.timedelta(days=7)
+    groups: dict[str, list] = {}
+    for it in data["items"].values():
+        if start <= dt.datetime.fromisoformat(it["collected_at"]) <= end:
+            groups.setdefault(it["category"], []).append(it)
+    for v in groups.values():
+        v.sort(key=lambda x: x["published"], reverse=True)
+    return groups
+
+
+def build(force: bool = False) -> bool:
+    data = load_data()
+    end = now_jst()
+    groups = group_week(data, end)
+    if not groups:
+        print("この1週間のデータがありません。先に collect を実行してください")
+        return False
+    oldest = min(dt.datetime.fromisoformat(it["collected_at"]) for v in groups.values() for it in v)
+    if not force and end - oldest < dt.timedelta(days=6):
+        print(f"まだ1週間分たまっていません（{oldest:%m/%d} から収集中）。--force で強制作成できます")
+        return False
+
+    start_d, end_d = (end - dt.timedelta(days=7)).date(), end.date()
+    summary = summarize(groups)
+    filename = f"weekly_{end_d:%Y%m%d}.png"
+    make_cover(groups, summary["keywords"], start_d, end_d, IMAGE_DIR / filename)
+    prune_images()
+    message = build_message(groups, summary, start_d, end_d, image_url_for(filename))
+
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OUT_FILE.write_text(json.dumps({"messages": [message]}, ensure_ascii=False, indent=1), encoding="utf-8")
+    data["last_weekly"] = end.isoformat(timespec="seconds")
+    save_data(data)
+    size_kb = len(json.dumps(message, ensure_ascii=False).encode()) / 1024
+    print(f"まとめ作成完了: {IMAGE_DIR / filename} / メッセージ {size_kb:.1f}KB")
+    return True
+
+
+def send() -> None:
+    if not OUT_FILE.exists():
+        print("送信するまとめがありません（build がスキップされた可能性があります）")
+        return
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    if not token:
+        sys.exit("LINE_CHANNEL_ACCESS_TOKEN が未設定です")
+    payload = json.loads(OUT_FILE.read_text(encoding="utf-8"))
+    user_id = os.environ.get("LINE_USER_ID")
+    if user_id:
+        url, body = "https://api.line.me/v2/bot/message/push", {"to": user_id, **payload}
+    else:
+        url, body = "https://api.line.me/v2/bot/message/broadcast", payload
+    r = requests.post(url, headers={"Authorization": f"Bearer {token}",
+                                    "Content-Type": "application/json"},
+                      data=json.dumps(body, ensure_ascii=False).encode("utf-8"), timeout=30)
+    if r.status_code != 200:
+        sys.exit(f"LINE 送信に失敗しました（{r.status_code}）: {r.text}")
+    OUT_FILE.unlink()
+    print("LINE に送信しました ✅", "(push)" if user_id else "(broadcast)")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="週刊ニュースまとめ LINE Bot")
+    p.add_argument("mode", choices=["collect", "build", "send"])
+    p.add_argument("--force", action="store_true", help="1週間たまっていなくても作成する")
+    a = p.parse_args()
+    if a.mode == "collect":
+        collect()
+    elif a.mode == "build":
+        build(force=a.force or os.environ.get("FORCE") == "1")
+    else:
+        send()
+
+
+if __name__ == "__main__":
+    main()
