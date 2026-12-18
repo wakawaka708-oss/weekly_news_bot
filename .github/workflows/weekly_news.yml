@@ -1,0 +1,85 @@
+name: weekly-news-linebot
+
+on:
+  schedule:
+    - cron: "0 22 * * *"    # 毎日 07:00 JST にニュース収集
+    - cron: "30 23 * * 6"   # 毎週日曜 08:30 JST に週刊まとめを送信
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "collect=収集のみ / weekly=収集＋まとめ送信（強制）"
+        type: choice
+        options: [collect, weekly]
+        default: collect
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-news-linebot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Decide mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "mode=$INPUT_MODE" >> "$GITHUB_OUTPUT"
+            echo "force=1" >> "$GITHUB_OUTPUT"
+          elif [ "$SCHEDULE" = "30 23 * * 6" ]; then
+            echo "mode=weekly" >> "$GITHUB_OUTPUT"
+            echo "force=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=collect" >> "$GITHUB_OUTPUT"
+            echo "force=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect news
+        run: python news_bot.py collect
+
+      - name: Install Japanese font
+        if: steps.mode.outputs.mode == 'weekly'
+        run: sudo apt-get update -q && sudo apt-get install -y -q fonts-noto-cjk
+
+      - name: Build weekly digest
+        if: steps.mode.outputs.mode == 'weekly'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          FORCE: ${{ steps.mode.outputs.force }}
+        run: python news_bot.py build
+
+      - name: Save data & images to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data images 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "news: ${{ steps.mode.outputs.mode }} $(TZ=Asia/Tokyo date +%F)"
+          git push
+
+      - name: Send to LINE
+        if: steps.mode.outputs.mode == 'weekly'
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: |
+          sleep 20
+          python news_bot.py send
