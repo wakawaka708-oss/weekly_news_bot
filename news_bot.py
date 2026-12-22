@@ -689,7 +689,7 @@ def build_daily() -> bool:
         return False
     picks = pick_daily(groups)
     day = f"{now:%m/%d}（{WEEKDAYS[now.weekday()]}）"
-    cover = {"type": "bubble", "size": "kilo", "body": {"type": "box", "layout": "vertical", "contents": [
+    cover = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "contents": [
         {"type": "text", "text": "☀️ 今日の注目ニュース", "weight": "bold", "size": "lg", "wrap": True},
         {"type": "text", "text": day, "size": "sm", "color": "#888888", "margin": "sm"},
         {"type": "text", "text": "ジャンルごとに特に押さえたい3本を選びました。", "size": "sm",
