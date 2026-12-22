@@ -3,17 +3,17 @@ name: weekly-news-linebot
 on:
   schedule:
     - cron: "0 22 * * *"    # 毎日 07:00 JST にニュース収集
-    - cron: "30 23 * * 6"   # 毎週日曜 08:30 JST に週刊まとめを送信
-  workflow_dispatch:
+    - cron: "30 23 * * 6"   # 毎週日曜 08:30 JST に週刊まとめを送信（UTC 土曜 23:30）
+  workflow_dispatch:         # 手動実行（テスト用）
     inputs:
       mode:
-        description: "collect=収集のみ / weekly=収集＋まとめ送信（強制）"
+        description: "collect=収集のみ / weekly=収集＋まとめ送信（1週間未満でも強制）"
         type: choice
         options: [collect, weekly]
         default: collect
 
 permissions:
-  contents: write
+  contents: write   # 収集データと表紙画像をリポジトリに保存するため
 
 concurrency:
   group: weekly-news-linebot
@@ -24,9 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -71,7 +71,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data images 2>/dev/null || true
+          git add data images docs 2>/dev/null || true
           git diff --cached --quiet || git commit -m "news: ${{ steps.mode.outputs.mode }} $(TZ=Asia/Tokyo date +%F)"
           git push
 
@@ -81,5 +81,5 @@ jobs:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
         run: |
-          sleep 20
+          sleep 20   # 画像の公開URLが反映されるまで少し待つ
           python news_bot.py send
