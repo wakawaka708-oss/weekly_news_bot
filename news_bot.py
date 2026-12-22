@@ -3,12 +3,15 @@
 週刊ニュースまとめ LINE Bot
 ================================
 毎日: Google ニュースの RSS からカテゴリ別に見出しを集めて data/news.json に貯める
+毎日: 各ジャンルの注目トピックス3本を選んで LINE に送る
 毎週: 1週間分を Gemini で要約し、表紙画像つきの Flex メッセージを LINE に送る
 
 使い方:
   python news_bot.py collect          # 今日のニュースを収集して保存
+  python news_bot.py daily            # 今日の注目ニュース（各ジャンル3本）の送信データを作る
   python news_bot.py build [--force]  # 1週間分のまとめ（画像＋送信データ）を作る
-  python news_bot.py send             # 作ったまとめを LINE に送る
+  python news_bot.py send             # 作ったデータを LINE に送る
+  python news_bot.py delete-richmenu  # このチャネルのリッチメニューをすべて削除
 
 必要な環境変数（コードに直接書かないこと）:
   LINE_CHANNEL_ACCESS_TOKEN  … LINE Messaging API のチャネルアクセストークン（必須: send）
@@ -585,6 +588,142 @@ def build(force: bool = False) -> bool:
     return True
 
 
+# ------------------------------------------------------------------
+# 毎日の注目トピックス（各ジャンル3本）
+# ------------------------------------------------------------------
+WEEKDAYS = "月火水木金土日"
+
+
+def group_recent(data: dict, end: dt.datetime, hours: int = 26) -> dict:
+    """直近 hours 時間に集めた記事をカテゴリ別にまとめる（毎日1回の収集分）"""
+    start = end - dt.timedelta(hours=hours)
+    groups: dict[str, list] = {}
+    for it in data["items"].values():
+        if is_noise(it["title"], it.get("source", "")):
+            continue
+        if dt.datetime.fromisoformat(it["collected_at"]) >= start:
+            groups.setdefault(it["category"], []).append(it)
+    for v in groups.values():
+        v.sort(key=lambda x: x["published"], reverse=True)
+    return groups
+
+
+def pick_daily(groups: dict) -> dict:
+    """各カテゴリから注目の3本と、ひとことポイントを選ぶ"""
+    fallback = {k: {"top": list(range(min(TOP_N, len(v)))), "points": []} for k, v in groups.items()}
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return fallback
+    lines = []
+    for cat in CATEGORIES:
+        items = groups.get(cat["key"], [])[:30]
+        if items:
+            lines.append(f"## {cat['key']}（{cat['name']}）")
+            lines += [f"{i}: {it['title']}" for i, it in enumerate(items)]
+    prompt = (
+        "あなたはニュース編集者です。以下は今日の日本のニュース見出しです（カテゴリ別・番号付き）。\n"
+        f"各カテゴリで、読者が特に押さえておくべき見出しを{TOP_N}つ選んでください。"
+        "同じ話題の重複は避け、影響が大きいものを優先します。\n"
+        "選んだ見出しそれぞれに、なぜ注目かを見出しから読み取れる事実だけで30字以内の日本語で添えてください"
+        "（推測・意見は書かない）。\n"
+        '出力はJSONのみ: {"<カテゴリkey>": {"top": [番号, 番号, 番号], "points": ["...", "...", "..."]}}\n\n'
+        + "\n".join(lines)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}
+    try:
+        r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
+        r.raise_for_status()
+        result = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception as ex:
+        print(f"[警告] Gemini の選定に失敗したため新しい順で作成: {ex}")
+        return fallback
+    clean = {}
+    for k, items in groups.items():
+        c = result.get(k) or {}
+        top, points = [], []
+        for idx, i in enumerate(c.get("top", [])):
+            if isinstance(i, int) and 0 <= i < len(items) and i not in top:
+                top.append(i)
+                pts = c.get("points") or []
+                points.append(str(pts[idx])[:40] if idx < len(pts) else "")
+        if not top:
+            top, points = fallback[k]["top"], []
+        clean[k] = {"top": top[:TOP_N], "points": points[:TOP_N]}
+    return clean
+
+
+def daily_bubble(cat: dict, items: list[dict], pick: dict) -> dict:
+    contents = []
+    for n, i in enumerate(pick["top"]):
+        it = items[i]
+        point = pick["points"][n] if n < len(pick["points"]) else ""
+        block = [{"type": "text", "text": f"{n + 1}. {cut(it['title'], 70)}", "size": "sm",
+                  "color": "#1565C0", "wrap": True, "maxLines": 3, "weight": "bold"}]
+        if point:
+            block.append({"type": "text", "text": f"💡 {point}", "size": "xs", "color": "#555555", "wrap": True})
+        block.append({"type": "text", "text": it.get("source") or " ", "size": "xxs", "color": "#999999"})
+        if n:
+            contents.append({"type": "separator", "margin": "md"})
+        contents.append({"type": "box", "layout": "vertical", "spacing": "xs", "margin": "md" if n else "none",
+                         "action": {"type": "uri", "label": "記事を開く", "uri": it["link"][:1000]},
+                         "contents": block})
+    return {
+        "type": "bubble", "size": "mega",
+        "header": {"type": "box", "layout": "vertical", "backgroundColor": cat["color"], "paddingAll": "14px",
+                   "contents": [{"type": "text", "text": f"{cat['emoji']} {cat['name']}", "color": "#FFFFFF",
+                                 "weight": "bold", "size": "lg"},
+                                {"type": "text", "text": f"今日の注目 {len(pick['top'])}本（{len(items)}件中）",
+                                 "color": "#FFFFFFCC", "size": "xs"}]},
+        "body": {"type": "box", "layout": "vertical", "contents": contents},
+    }
+
+
+def build_daily() -> bool:
+    data = load_data()
+    now = now_jst()
+    groups = group_recent(data, now)
+    if not groups:
+        print("今日の記事がありません（収集に失敗した可能性があります）")
+        return False
+    picks = pick_daily(groups)
+    day = f"{now:%m/%d}（{WEEKDAYS[now.weekday()]}）"
+    cover = {"type": "bubble", "size": "kilo", "body": {"type": "box", "layout": "vertical", "contents": [
+        {"type": "text", "text": "☀️ 今日の注目ニュース", "weight": "bold", "size": "lg", "wrap": True},
+        {"type": "text", "text": day, "size": "sm", "color": "#888888", "margin": "sm"},
+        {"type": "text", "text": "ジャンルごとに特に押さえたい3本を選びました。", "size": "sm",
+         "color": "#444444", "wrap": True, "margin": "lg"},
+        {"type": "text", "text": "横にスワイプ →", "size": "xs", "color": "#AAAAAA", "margin": "lg"}]}}
+    bubbles = [cover] + [daily_bubble(c, groups[c["key"]], picks[c["key"]])
+                         for c in CATEGORIES if groups.get(c["key"])]
+    message = {"type": "flex", "altText": f"☀️ 今日の注目ニュース {day}",
+               "contents": {"type": "carousel", "contents": bubbles[:12]}}
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OUT_FILE.write_text(json.dumps({"messages": [message]}, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"今日の注目ニュース作成完了（{len(bubbles) - 1}ジャンル）")
+    return True
+
+
+# ------------------------------------------------------------------
+# リッチメニューの削除（このチャネルに API で作られたものをすべて消す）
+# ------------------------------------------------------------------
+def delete_richmenus() -> None:
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    if not token:
+        sys.exit("LINE_CHANNEL_ACCESS_TOKEN が未設定です")
+    h = {"Authorization": f"Bearer {token}"}
+    r = requests.delete("https://api.line.me/v2/bot/user/all/richmenu", headers=h, timeout=30)
+    print("デフォルト設定の解除:", r.status_code)
+    r = requests.get("https://api.line.me/v2/bot/richmenu/list", headers=h, timeout=30)
+    r.raise_for_status()
+    menus = r.json().get("richmenus", [])
+    for m in menus:
+        d = requests.delete(f"https://api.line.me/v2/bot/richmenu/{m['richMenuId']}", headers=h, timeout=30)
+        print(f"削除: {m.get('name', '')} → {d.status_code}")
+    print(f"リッチメニュー削除完了（{len(menus)}件）")
+
+
 def send() -> None:
     if not OUT_FILE.exists():
         print("送信するまとめがありません（build がスキップされた可能性があります）")
@@ -609,13 +748,17 @@ def send() -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="週刊ニュースまとめ LINE Bot")
-    p.add_argument("mode", choices=["collect", "build", "send"])
+    p.add_argument("mode", choices=["collect", "build", "daily", "send", "delete-richmenu"])
     p.add_argument("--force", action="store_true", help="1週間たまっていなくても作成する")
     a = p.parse_args()
     if a.mode == "collect":
         collect()
     elif a.mode == "build":
         build(force=a.force or os.environ.get("FORCE") == "1")
+    elif a.mode == "daily":
+        build_daily()
+    elif a.mode == "delete-richmenu":
+        delete_richmenus()
     else:
         send()
 
