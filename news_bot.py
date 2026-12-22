@@ -43,6 +43,11 @@ BASE_DIR = Path(os.environ.get("NEWS_BOT_DIR") or Path(__file__).resolve().paren
 DATA_FILE = BASE_DIR / "data" / "news.json"
 IMAGE_DIR = BASE_DIR / "images"
 OUT_FILE = BASE_DIR / "out" / "payload.json"
+PAGES_DIR = BASE_DIR / "docs"   # GitHub Pages で公開する全件一覧ページ
+
+# ニュースではない銘柄・投信の情報ページなどを除外する
+EXCLUDE_SOURCES = {"Yahoo!ファイナンス", "Yahoo!ファイナンス "}
+EXCLUDE_TITLE = re.compile(r"株価・株式情報|投資信託情報|基準価格|：株価|株価チャート|銘柄情報")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 UA = "Mozilla/5.0 (compatible; weekly-news-linebot/1.0)"
@@ -130,6 +135,10 @@ def clean_title(title: str, source: str) -> str:
     return title.strip()
 
 
+def is_noise(title: str, source: str) -> bool:
+    return source.strip() in EXCLUDE_SOURCES or bool(EXCLUDE_TITLE.search(title))
+
+
 def entries_to_items(entries, cat_key: str, collected_at: str) -> list[dict]:
     items = []
     for e in entries[:MAX_PER_CATEGORY_PER_DAY]:
@@ -137,7 +146,7 @@ def entries_to_items(entries, cat_key: str, collected_at: str) -> list[dict]:
         source = src.get("title", "") if hasattr(src, "get") else ""
         title = clean_title(e.get("title", ""), source)
         link = e.get("link", "")
-        if not title or not link.startswith("https://"):
+        if not title or not link.startswith("https://") or is_noise(title, source):
             continue
         published = None
         if e.get("published_parsed"):
@@ -356,7 +365,15 @@ def cover_bubble(total: int, ncat: int, keywords: list[str], start, end, image_u
     return bubble
 
 
-def category_bubble(cat: dict, items: list[dict], info: dict) -> dict:
+def link_footer(label: str, uri: str | None, color: str = "#1565C0") -> dict | None:
+    if not uri:
+        return None
+    return {"type": "box", "layout": "vertical", "paddingAll": "8px", "contents": [
+        {"type": "button", "style": "link", "height": "sm", "color": color,
+         "action": {"type": "uri", "label": label, "uri": uri}}]}
+
+
+def category_bubble(cat: dict, items: list[dict], info: dict, page_url: str | None = None) -> dict:
     contents = []
     if info.get("summary"):
         contents += [
@@ -376,7 +393,7 @@ def category_bubble(cat: dict, items: list[dict], info: dict) -> dict:
                 {"type": "text", "text": it.get("source") or " ", "size": "xxs", "color": "#999999"},
             ],
         })
-    return {
+    bubble = {
         "type": "bubble", "size": "mega",
         "header": {"type": "box", "layout": "vertical", "backgroundColor": cat["color"],
                    "paddingAll": "16px", "contents": [
@@ -386,19 +403,136 @@ def category_bubble(cat: dict, items: list[dict], info: dict) -> dict:
                    ]},
         "body": {"type": "box", "layout": "vertical", "contents": contents},
     }
+    footer = link_footer(f"全{len(items)}件を見る ›", f"{page_url}#{cat['key']}" if page_url else None, cat["color"])
+    if footer:
+        bubble["footer"] = footer
+    return bubble
 
 
-def build_message(groups, summary, start, end, image_url) -> dict:
+def build_message(groups, summary, start, end, image_url, page_url=None) -> dict:
     total = sum(len(v) for v in groups.values())
-    bubbles = [cover_bubble(total, len(groups), summary["keywords"], start, end, image_url)]
+    cover = cover_bubble(total, len(groups), summary["keywords"], start, end, image_url)
+    footer = link_footer(f"全{total}件の一覧ページを開く ›", page_url)
+    if footer:
+        cover["footer"] = footer
+    bubbles = [cover]
     for cat in CATEGORIES:
         if groups.get(cat["key"]):
-            bubbles.append(category_bubble(cat, groups[cat["key"]], summary["categories"][cat["key"]]))
+            bubbles.append(category_bubble(cat, groups[cat["key"]],
+                                           summary["categories"][cat["key"]], page_url))
     return {
         "type": "flex",
         "altText": f"📬 週刊ニュースまとめ {start:%m/%d}〜{end:%m/%d}（{total}件）",
         "contents": {"type": "carousel", "contents": bubbles[:12]},
     }
+
+
+# ------------------------------------------------------------------
+# 全件一覧ページ（GitHub Pages で公開）
+# ------------------------------------------------------------------
+PAGE_CSS = """
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;
+background:#F4F5F7;color:#222;line-height:1.6}
+header{background:#0F1B2D;color:#fff;padding:20px 16px 14px}
+header small{color:#FFB300;font-weight:700;letter-spacing:.08em}header h1{margin:2px 0 4px;font-size:22px}
+header p{margin:0;color:#B0BEC5;font-size:13px}
+.kw{margin-top:8px}.kw span{display:inline-block;background:#FFB300;color:#0F1B2D;font-weight:700;
+font-size:12px;border-radius:12px;padding:1px 9px;margin:2px 4px 2px 0}
+nav{position:sticky;top:0;z-index:2;background:#fff;border-bottom:1px solid #ddd;padding:8px;
+display:flex;gap:6px;overflow-x:auto;white-space:nowrap}
+nav a{flex:none;text-decoration:none;color:#fff;font-size:13px;font-weight:700;border-radius:14px;padding:4px 10px}
+.search{padding:10px 12px 0}.search input{width:100%;font-size:16px;padding:9px 12px;border:1px solid #ccc;border-radius:8px}
+main{max-width:760px;margin:0 auto;padding:4px 12px 40px}
+section{background:#fff;border-radius:14px;margin:14px 0;overflow:hidden;scroll-margin-top:56px;
+box-shadow:0 1px 3px rgba(0,0,0,.06)}
+section h2{margin:0;color:#fff;font-size:18px;padding:12px 16px}section h2 span{font-size:12px;opacity:.85;margin-left:6px}
+.sum{margin:0;padding:12px 16px;font-size:14px;color:#444;background:#FAFAFA;border-bottom:1px solid #eee}
+ol{margin:0;padding:0;list-style:none}li{border-bottom:1px solid #f0f0f0}li:last-child{border:0}
+li a{display:block;padding:10px 16px;text-decoration:none;color:#1565C0;font-size:15px}
+li a:active{background:#EEF4FF}li .m{display:block;color:#999;font-size:11px;margin-top:2px}
+.weeks a{display:block;background:#fff;border-radius:10px;padding:14px 16px;margin:10px 0;color:#1565C0;text-decoration:none}
+footer{text-align:center;color:#999;font-size:12px;padding:16px}
+"""
+
+PAGE_JS = """
+const q=document.getElementById('q');q&&q.addEventListener('input',()=>{const v=q.value.trim().toLowerCase();
+document.querySelectorAll('li').forEach(li=>{li.style.display=!v||li.textContent.toLowerCase().includes(v)?'':'none'});});
+"""
+
+
+def esc(s: str) -> str:
+    import html
+    return html.escape(s or "", quote=True)
+
+
+def page_base_url() -> str | None:
+    base = os.environ.get("PAGES_BASE_URL")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not base and repo:
+        owner, name = repo.split("/", 1)
+        base = f"https://{owner.lower()}.github.io/{name}"
+    return base.rstrip("/") if base else None
+
+
+def build_page(groups, summary, start, end, filename) -> Path:
+    cats = [c for c in CATEGORIES if groups.get(c["key"])]
+    total = sum(len(v) for v in groups.values())
+    nav = "".join(f'<a href="#{c["key"]}" style="background:{c["color"]}">{c["emoji"]} {esc(c["name"])}</a>'
+                  for c in cats)
+    kw = "".join(f"<span>#{esc(k)}</span>" for k in summary["keywords"])
+    sections = []
+    for c in cats:
+        items = groups[c["key"]]
+        info = summary["categories"].get(c["key"], {})
+        rows = []
+        for it in items:
+            try:
+                d = dt.datetime.fromisoformat(it["published"]).strftime("%m/%d %H:%M")
+            except ValueError:
+                d = ""
+            rows.append(f'<li><a href="{esc(it["link"])}" target="_blank" rel="noopener">{esc(it["title"])}'
+                        f'<span class="m">{esc(it.get("source", ""))}　{d}</span></a></li>')
+        summary_html = f'<p class="sum">{esc(info.get("summary", ""))}</p>' if info.get("summary") else ""
+        sections.append(
+            f'<section id="{c["key"]}"><h2 style="background:{c["color"]}">{c["emoji"]} {esc(c["name"])}'
+            f'<span>{len(items)}件</span></h2>{summary_html}<ol>{"".join(rows)}</ol></section>')
+    html_doc = f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>週刊ニュースまとめ {start:%m/%d}〜{end:%m/%d}</title><style>{PAGE_CSS}</style></head><body>
+<header><small>WEEKLY NEWS DIGEST</small><h1>📬 週刊ニュースまとめ</h1>
+<p>{start:%Y/%m/%d} 〜 {end:%m/%d}　|　{total}件</p><div class="kw">{kw}</div></header>
+<nav>{nav}</nav><div class="search"><input id="q" type="search" placeholder="🔍 見出しを絞り込む"></div>
+<main>{"".join(sections)}</main>
+<footer><a href="index.html">過去のまとめ一覧</a><br>見出しは Google ニュースより。記事の内容は各配信元でご確認ください。</footer>
+<script>{PAGE_JS}</script></body></html>"""
+    PAGES_DIR.mkdir(parents=True, exist_ok=True)
+    path = PAGES_DIR / filename
+    path.write_text(html_doc, encoding="utf-8")
+    write_page_index()
+    return path
+
+
+def write_page_index() -> None:
+    pages = sorted(PAGES_DIR.glob("weekly_*.html"), reverse=True)
+    links = "".join(f'<a href="{p.name}">📬 {p.stem[7:11]}/{p.stem[11:13]}/{p.stem[13:15]} 配信分</a>'
+                    for p in pages)
+    (PAGES_DIR / "index.html").write_text(
+        f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>週刊ニュースまとめ 一覧</title><style>{PAGE_CSS}</style></head><body>
+<header><small>WEEKLY NEWS DIGEST</small><h1>📚 過去のまとめ</h1><p>新しい順</p></header>
+<main class="weeks">{links or "<p>まだありません</p>"}</main></body></html>""", encoding="utf-8")
+    (PAGES_DIR / ".nojekyll").write_text("", encoding="utf-8")
+
+
+def prune_pages() -> None:
+    limit = now_jst().date() - dt.timedelta(weeks=KEEP_IMAGES_WEEKS * 3)
+    for p in PAGES_DIR.glob("weekly_*.html"):
+        try:
+            if dt.datetime.strptime(p.stem[7:], "%Y%m%d").date() < limit:
+                p.unlink()
+        except ValueError:
+            pass
 
 
 # ------------------------------------------------------------------
@@ -408,6 +542,8 @@ def group_week(data: dict, end: dt.datetime) -> dict:
     start = end - dt.timedelta(days=7)
     groups: dict[str, list] = {}
     for it in data["items"].values():
+        if is_noise(it["title"], it.get("source", "")):
+            continue
         if start <= dt.datetime.fromisoformat(it["collected_at"]) <= end:
             groups.setdefault(it["category"], []).append(it)
     for v in groups.values():
@@ -432,7 +568,13 @@ def build(force: bool = False) -> bool:
     filename = f"weekly_{end_d:%Y%m%d}.png"
     make_cover(groups, summary["keywords"], start_d, end_d, IMAGE_DIR / filename)
     prune_images()
-    message = build_message(groups, summary, start_d, end_d, image_url_for(filename))
+    page_name = f"weekly_{end_d:%Y%m%d}.html"
+    build_page(groups, summary, start_d, end_d, page_name)
+    prune_pages()
+    write_page_index()
+    base = page_base_url()
+    page_url = f"{base}/{page_name}" if base else None
+    message = build_message(groups, summary, start_d, end_d, image_url_for(filename), page_url)
 
     OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     OUT_FILE.write_text(json.dumps({"messages": [message]}, ensure_ascii=False, indent=1), encoding="utf-8")
