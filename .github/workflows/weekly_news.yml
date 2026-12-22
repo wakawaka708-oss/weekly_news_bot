@@ -2,18 +2,18 @@ name: weekly-news-linebot
 
 on:
   schedule:
-    - cron: "0 22 * * *"    # 毎日 07:00 JST にニュース収集
+    - cron: "0 22 * * *"    # 毎日 07:00 JST に収集＋今日の注目ニュースを送信
     - cron: "30 23 * * 6"   # 毎週日曜 08:30 JST に週刊まとめを送信（UTC 土曜 23:30）
   workflow_dispatch:         # 手動実行（テスト用）
     inputs:
       mode:
-        description: "collect=収集のみ / weekly=収集＋まとめ送信（1週間未満でも強制）"
+        description: "collect=収集のみ / daily=今日の注目を送信 / weekly=週刊まとめを送信 / delete-richmenu=リッチメニュー削除"
         type: choice
-        options: [collect, weekly]
-        default: collect
+        options: [collect, daily, weekly, delete-richmenu]
+        default: daily
 
 permissions:
-  contents: write   # 収集データと表紙画像をリポジトリに保存するため
+  contents: write   # 収集データ・表紙画像・一覧ページをリポジトリに保存するため
 
 concurrency:
   group: weekly-news-linebot
@@ -48,12 +48,26 @@ jobs:
             echo "mode=weekly" >> "$GITHUB_OUTPUT"
             echo "force=0" >> "$GITHUB_OUTPUT"
           else
-            echo "mode=collect" >> "$GITHUB_OUTPUT"
+            echo "mode=daily" >> "$GITHUB_OUTPUT"
             echo "force=0" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Delete rich menus
+        if: steps.mode.outputs.mode == 'delete-richmenu'
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+        run: python news_bot.py delete-richmenu
+
       - name: Collect news
+        if: steps.mode.outputs.mode != 'delete-richmenu'
         run: python news_bot.py collect
+
+      - name: Build daily picks
+        if: steps.mode.outputs.mode == 'daily'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: python news_bot.py daily
 
       - name: Install Japanese font
         if: steps.mode.outputs.mode == 'weekly'
@@ -68,6 +82,7 @@ jobs:
         run: python news_bot.py build
 
       - name: Save data & images to repository
+        if: steps.mode.outputs.mode != 'delete-richmenu'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -76,10 +91,11 @@ jobs:
           git push
 
       - name: Send to LINE
-        if: steps.mode.outputs.mode == 'weekly'
+        if: steps.mode.outputs.mode == 'daily' || steps.mode.outputs.mode == 'weekly'
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          MODE: ${{ steps.mode.outputs.mode }}
         run: |
-          sleep 20   # 画像の公開URLが反映されるまで少し待つ
+          if [ "$MODE" = "weekly" ]; then sleep 20; fi   # 画像の公開URLが反映されるまで待つ
           python news_bot.py send
